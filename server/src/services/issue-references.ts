@@ -174,8 +174,8 @@ export function issueReferenceService(db: Db) {
     }
   }
 
-  async function issueById(issueId: string, dbOrTx: any = db) {
-    return dbOrTx
+  async function issueById(issueId: string, dbOrTx: any = db, lock = false) {
+    const query = dbOrTx
       .select({
         id: issues.id,
         companyId: issues.companyId,
@@ -183,13 +183,14 @@ export function issueReferenceService(db: Db) {
         description: issues.description,
       })
       .from(issues)
-      .where(eq(issues.id, issueId))
+      .where(eq(issues.id, issueId));
+    return (lock ? query.for("update") : query)
       .then((rows: Array<{ id: string; companyId: string; title: string; description: string | null }>) => rows[0] ?? null);
   }
 
   async function syncIssue(issueId: string, dbOrTx: any = db) {
     const runSync = async (tx: any) => {
-      const issue = await issueById(issueId, tx);
+      const issue = await issueById(issueId, tx, true);
       if (!issue) throw notFound("Issue not found");
 
       await replaceSourceMentions({
@@ -221,10 +222,11 @@ export function issueReferenceService(db: Db) {
         companyId: issueComments.companyId,
         issueId: issueComments.issueId,
         body: issueComments.body,
+        deletedAt: issueComments.deletedAt,
       })
       .from(issueComments)
       .where(eq(issueComments.id, commentId))
-      .then((rows: Array<{ id: string; companyId: string; issueId: string; body: string }>) => rows[0] ?? null);
+      .then((rows: Array<{ id: string; companyId: string; issueId: string; body: string; deletedAt: Date | null }>) => rows[0] ?? null);
     if (!comment) throw notFound("Issue comment not found");
 
     await replaceSourceMentions({
@@ -233,7 +235,7 @@ export function issueReferenceService(db: Db) {
       sourceKind: "comment",
       sourceRecordId: comment.id,
       documentKey: null,
-      text: comment.body,
+      text: comment.deletedAt ? null : comment.body,
     }, dbOrTx);
   }
 
@@ -297,6 +299,12 @@ export function issueReferenceService(db: Db) {
       .where(and(eq(issueReferenceMentions.sourceKind, "document"), eq(issueReferenceMentions.sourceRecordId, documentId)));
   }
 
+  async function deleteCommentSource(commentId: string, dbOrTx: any = db) {
+    await dbOrTx
+      .delete(issueReferenceMentions)
+      .where(and(eq(issueReferenceMentions.sourceKind, "comment"), eq(issueReferenceMentions.sourceRecordId, commentId)));
+  }
+
   async function syncAllForIssue(issueId: string, dbOrTx: any = db) {
     const issue = await issueById(issueId, dbOrTx);
     if (!issue) throw notFound("Issue not found");
@@ -335,8 +343,12 @@ export function issueReferenceService(db: Db) {
     }
   }
 
-  async function listIssueReferenceSummary(issueId: string, dbOrTx: any = db): Promise<IssueRelatedWorkSummary> {
-      const issue = await issueById(issueId, dbOrTx);
+  async function listIssueReferenceSummary(
+    issueId: string,
+    dbOrTx: any = db,
+    known?: { companyId: string },
+  ): Promise<IssueRelatedWorkSummary> {
+      const issue = known ? { id: issueId, companyId: known.companyId } : await issueById(issueId, dbOrTx);
       if (!issue) throw notFound("Issue not found");
 
       const [outboundRows, inboundRows] = await Promise.all([
@@ -429,6 +441,7 @@ export function issueReferenceService(db: Db) {
     syncAnnotationComment,
     syncDocument,
     deleteDocumentSource,
+    deleteCommentSource,
     syncAllForIssue,
     syncAllForCompany,
     listIssueReferenceSummary,

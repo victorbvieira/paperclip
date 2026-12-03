@@ -1,8 +1,19 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+import { randomUUID } from "node:crypto";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
-import { isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
+import { isUniqueViolation } from "../db-errors.js";
+import { insertRowsInChunks } from "./batch-insert.js";
+import type { ImportIssueDocumentRow } from "./import-write-types.js";
+import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
+
+// Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
+export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
 
 function normalizeDocumentKey(key: string) {
   const normalized = key.trim().toLowerCase();
@@ -11,10 +22,6 @@ function normalizeDocumentKey(key: string) {
     throw unprocessable("Invalid document key", parsed.error.issues);
   }
   return parsed.data;
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return !!error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "23505";
 }
 
 function nextAvailableDocumentKey(sourceKey: string, existingKeys: string[]) {
@@ -39,7 +46,7 @@ export function extractLegacyPlanBody(description: string | null | undefined) {
   return body ? body : null;
 }
 
-function mapIssueDocumentRow(
+export function mapIssueDocumentRow(
   row: {
     id: string;
     companyId: string;
@@ -57,6 +64,7 @@ function mapIssueDocumentRow(
     lockedAt: Date | null;
     lockedByAgentId: string | null;
     lockedByUserId: string | null;
+    sourceTrust: typeof documents.$inferSelect.sourceTrust;
     createdAt: Date;
     updatedAt: Date;
   },
@@ -79,12 +87,13 @@ function mapIssueDocumentRow(
     lockedAt: row.lockedAt,
     lockedByAgentId: row.lockedByAgentId,
     lockedByUserId: row.lockedByUserId,
+    sourceTrust: row.sourceTrust ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
 }
 
-const issueDocumentSelect = {
+export const issueDocumentSelect = {
   id: documents.id,
   companyId: documents.companyId,
   issueId: issueDocuments.issueId,
@@ -101,6 +110,7 @@ const issueDocumentSelect = {
   lockedAt: documents.lockedAt,
   lockedByAgentId: documents.lockedByAgentId,
   lockedByUserId: documents.lockedByUserId,
+  sourceTrust: documents.sourceTrust,
   createdAt: documents.createdAt,
   updatedAt: documents.updatedAt,
 };
@@ -122,7 +132,7 @@ export function documentService(db: Db) {
           .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, "plan")))
           .then((rows) => rows[0] ?? null),
         db
-          .select(issueDocumentSelect)
+          .select({ ...issueDocumentSelect, latestBody: sql<string>`''` })
           .from(issueDocuments)
           .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
           .where(eq(issueDocuments.issueId, issue.id))
@@ -166,6 +176,52 @@ export function documentService(db: Db) {
       return row ? mapIssueDocumentRow(row, true) : null;
     },
 
+    /** Caller authorizes the task set first. One query reads only the requested key. */
+    getIssueDocumentsByKey: async (companyId: string, issueIds: string[], rawKey: string, includeBody = true) => {
+      const key = normalizeDocumentKey(rawKey);
+      if (issueIds.length > ISSUE_DOCUMENT_BATCH_MAX_IDS) throw unprocessable("Too many issue document IDs");
+      if (!issueIds.length) return [];
+      const join = and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, companyId));
+      const condition = and(eq(issueDocuments.companyId, companyId), inArray(issueDocuments.issueId, issueIds), eq(issueDocuments.key, key));
+      const read = async (connection: Db) => {
+        if (includeBody) {
+          // PostgreSQL counts encoded JSON one body at a time; no bodies cross
+          // into the app before the entire set fits. The same snapshot below
+          // prevents a concurrent edit from growing the admitted response.
+          const [size] = await connection.select({ bytes: sql<string>`coalesce(sum(octet_length(to_json(${documents.latestBody})::text)), 0)` })
+            .from(issueDocuments).innerJoin(documents, join).where(condition);
+          if (Number(size.bytes) > ISSUE_DOCUMENT_BATCH_MAX_BYTES) {
+            throw payloadTooLarge("Document batch exceeds 8 MiB; split issueIds into smaller requests or use includeBody=false", { maxResponseBytes: ISSUE_DOCUMENT_BATCH_MAX_BYTES });
+          }
+        }
+        const rows = await connection
+          .select({ ...issueDocumentSelect, latestBody: includeBody ? documents.latestBody : sql<string>`''` })
+          .from(issueDocuments).innerJoin(documents, join).where(condition);
+        return rows.map(row => mapIssueDocumentRow(row, includeBody));
+      };
+      return includeBody
+        ? db.transaction(tx => read(tx as unknown as Db), { isolationLevel: "repeatable read", accessMode: "read only" })
+        : read(db);
+    },
+
+    /** Bounded receipt read: never load every historical body for one revision. */
+    getIssueDocumentRevision: async (issueId: string, rawKey: string, revisionId: string) => {
+      const key = normalizeDocumentKey(rawKey);
+      const [revision] = await db.select({
+        id: documentRevisions.id, companyId: documentRevisions.companyId,
+        documentId: documentRevisions.documentId, issueId: issueDocuments.issueId, key: issueDocuments.key,
+        revisionNumber: documentRevisions.revisionNumber, title: documentRevisions.title,
+        format: documentRevisions.format, body: documentRevisions.body, changeSummary: documentRevisions.changeSummary,
+        createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
+        createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
+        latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
+      }).from(issueDocuments)
+        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
+        .innerJoin(documentRevisions, and(eq(documentRevisions.documentId, documents.id), eq(documentRevisions.companyId, documents.companyId)))
+        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key), eq(documentRevisions.id, revisionId))).limit(1);
+      return revision ? { ...revision, isLatest: revision.latestRevisionId === revision.id } : null;
+    },
+
     listIssueDocumentRevisions: async (issueId: string, rawKey: string) => {
       const key = normalizeDocumentKey(rawKey);
       return db
@@ -182,6 +238,7 @@ export function documentService(db: Db) {
           changeSummary: documentRevisions.changeSummary,
           createdByAgentId: documentRevisions.createdByAgentId,
           createdByUserId: documentRevisions.createdByUserId,
+          createdByRunId: documentRevisions.createdByRunId,
           createdAt: documentRevisions.createdAt,
         })
         .from(issueDocuments)
@@ -202,11 +259,13 @@ export function documentService(db: Db) {
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
       createdByRunId?: string | null;
+      sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
-    }) => {
+    }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
-        .select({ id: issues.id, companyId: issues.companyId })
+        .select({ id: issues.id, companyId: issues.companyId, createdByUserId: issues.createdByUserId,
+          responsibleUserId: issues.responsibleUserId })
         .from(issues)
         .where(eq(issues.id, input.issueId))
         .then((rows) => rows[0] ?? null);
@@ -216,6 +275,7 @@ export function documentService(db: Db) {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
+          await notifyStatusCardIssueChange(tx, issue.companyId);
           const now = new Date();
           const existing = await tx
             .select({
@@ -235,6 +295,7 @@ export function documentService(db: Db) {
               lockedAt: documents.lockedAt,
               lockedByAgentId: documents.lockedByAgentId,
               lockedByUserId: documents.lockedByUserId,
+              sourceTrust: documents.sourceTrust,
               createdAt: documents.createdAt,
               updatedAt: documents.updatedAt,
             })
@@ -242,6 +303,16 @@ export function documentService(db: Db) {
             .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
             .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key)))
             .then((rows) => rows[0] ?? null);
+
+          await assertAgentInteraction(tx, {
+            companyId: issue.companyId, actorAgentId: input.createdByAgentId,
+            operation: options.initialTaskCreation && !existing ? "mention" : "edit", issueId: issue.id,
+            texts: [
+              ...(!existing || input.body !== existing.latestBody ? [input.body] : []),
+              ...(input.title !== undefined && input.title !== existing?.title ? [input.title ?? ""] : []),
+              input.changeSummary ?? "",
+            ], lock: true,
+          });
 
           if (existing) {
             if (existing.lockedAt) {
@@ -252,6 +323,7 @@ export function documentService(db: Db) {
                   .where(eq(issueDocuments.issueId, issue.id));
                 const fallbackKey = nextAvailableDocumentKey(key, issueDocumentKeys.map((row) => row.key));
 
+                await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
                 const [document] = await tx
                   .insert(documents)
                   .values({
@@ -268,6 +340,7 @@ export function documentService(db: Db) {
                     lockedAt: null,
                     lockedByAgentId: null,
                     lockedByUserId: null,
+                    sourceTrust: input.sourceTrust ?? null,
                     createdAt: now,
                     updatedAt: now,
                   })
@@ -327,6 +400,7 @@ export function documentService(db: Db) {
                     lockedAt: null,
                     lockedByAgentId: null,
                     lockedByUserId: null,
+                    sourceTrust: document.sourceTrust ?? null,
                     createdAt: document.createdAt,
                     updatedAt: document.updatedAt,
                   },
@@ -341,7 +415,7 @@ export function documentService(db: Db) {
             }
 
             if (!input.baseRevisionId) {
-              throw conflict("Document update requires baseRevisionId", {
+              throw conflict("Document update requires baseRevisionId. GET the current document, read its body and latestRevisionId, then set baseRevisionId to that latestRevisionId when updating.", {
                 currentRevisionId: existing.latestRevisionId,
               });
             }
@@ -351,6 +425,7 @@ export function documentService(db: Db) {
               });
             }
 
+            await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
             const nextRevisionNumber = existing.latestRevisionNumber + 1;
             const [revision] = await tx
               .insert(documentRevisions)
@@ -379,6 +454,7 @@ export function documentService(db: Db) {
                 latestRevisionNumber: nextRevisionNumber,
                 updatedByAgentId: input.createdByAgentId ?? null,
                 updatedByUserId: input.createdByUserId ?? null,
+                sourceTrust: input.sourceTrust ?? null,
                 updatedAt: now,
               })
               .where(eq(documents.id, existing.id));
@@ -402,6 +478,7 @@ export function documentService(db: Db) {
                 lockedAt: existing.lockedAt,
                 lockedByAgentId: existing.lockedByAgentId,
                 lockedByUserId: existing.lockedByUserId,
+                sourceTrust: input.sourceTrust ?? null,
                 updatedAt: now,
               },
             };
@@ -411,6 +488,7 @@ export function documentService(db: Db) {
             throw conflict("Document does not exist yet", { key });
           }
 
+          await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
           const [document] = await tx
             .insert(documents)
             .values({
@@ -427,6 +505,7 @@ export function documentService(db: Db) {
               lockedAt: null,
               lockedByAgentId: null,
               lockedByUserId: null,
+              sourceTrust: input.sourceTrust ?? null,
               createdAt: now,
               updatedAt: now,
             })
@@ -462,6 +541,15 @@ export function documentService(db: Db) {
             createdAt: now,
             updatedAt: now,
           });
+          if (key === "plan") {
+            emitPlanCreatedAfterCommit({
+              companyId: issue.companyId,
+              createdByAgentId: input.createdByAgentId,
+              createdByUserId: input.createdByUserId,
+              atTaskCreation: options.initialTaskCreation === true,
+              task: issue,
+            });
+          }
 
           return {
             created: true as const,
@@ -482,13 +570,14 @@ export function documentService(db: Db) {
               lockedAt: document.lockedAt,
               lockedByAgentId: document.lockedByAgentId,
               lockedByUserId: document.lockedByUserId,
+              sourceTrust: document.sourceTrust ?? null,
               createdAt: document.createdAt,
               updatedAt: document.updatedAt,
             },
           };
           });
         } catch (error) {
-          if (isUniqueViolation(error)) {
+          if (isUniqueViolation(error, "issue_documents_company_issue_key_uq")) {
             if (input.lockedDocumentStrategy === "create_new_document" && attempt < maxAttempts - 1) {
               continue;
             }
@@ -499,6 +588,78 @@ export function documentService(db: Db) {
       }
 
       throw conflict("Unable to choose a new document key for locked document", { key });
+    },
+
+    /**
+     * Batched issue-document insert for company import.
+     *
+     * Every imported document is a fresh create (the issue is brand new), so we
+     * skip {@link upsertIssueDocument}'s per-row existence/lock/base-revision
+     * dance and the follow-up latest-revision update: ids are pre-generated so
+     * `latest_revision_id` can be written inline. Documents, their initial
+     * revisions, and the issue links are each inserted in chunked statements.
+     */
+    createIssueDocumentsForImport: async (rows: ImportIssueDocumentRow[]): Promise<void> => {
+      if (rows.length === 0) return;
+      const now = new Date();
+      const documentRows: Array<Record<string, unknown>> = [];
+      const revisionRows: Array<Record<string, unknown>> = [];
+      const linkRows: Array<Record<string, unknown>> = [];
+      for (const row of rows) {
+        const key = normalizeDocumentKey(row.key);
+        const documentId = randomUUID();
+        const revisionId = randomUUID();
+        documentRows.push({
+          id: documentId,
+          companyId: row.companyId,
+          title: row.title ?? null,
+          format: row.format,
+          latestBody: row.body,
+          latestRevisionId: revisionId,
+          latestRevisionNumber: 1,
+          createdByAgentId: row.createdByAgentId ?? null,
+          createdByUserId: row.createdByUserId ?? null,
+          updatedByAgentId: row.createdByAgentId ?? null,
+          updatedByUserId: row.createdByUserId ?? null,
+          lockedAt: null,
+          lockedByAgentId: null,
+          lockedByUserId: null,
+          sourceTrust: row.sourceTrust ?? null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        revisionRows.push({
+          id: revisionId,
+          companyId: row.companyId,
+          documentId,
+          revisionNumber: 1,
+          title: row.title ?? null,
+          format: row.format,
+          body: row.body,
+          changeSummary: null,
+          createdByAgentId: row.createdByAgentId ?? null,
+          createdByUserId: row.createdByUserId ?? null,
+          createdByRunId: row.createdByRunId ?? null,
+          createdAt: now,
+        });
+        linkRows.push({
+          companyId: row.companyId,
+          issueId: row.issueId,
+          documentId,
+          key,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      await db.transaction(async (tx) => {
+        for (const companyId of new Set(rows.map(row => row.companyId))) {
+          await notifyStatusCardIssueChange(tx, companyId);
+          await notifyIssueRecovery(tx, { companyId });
+        }
+        await insertRowsInChunks(tx, documents, documentRows);
+        await insertRowsInChunks(tx, documentRevisions, revisionRows);
+        await insertRowsInChunks(tx, issueDocuments, linkRows);
+      });
     },
 
     restoreIssueDocumentRevision: async (input: {
@@ -541,12 +702,17 @@ export function documentService(db: Db) {
           .then((rows) => rows[0] ?? null);
 
         if (!revision) throw notFound("Document revision not found");
+        await assertAgentInteraction(tx, {
+          companyId: existing.companyId, actorAgentId: input.createdByAgentId,
+          operation: "edit", issueId: input.issueId, texts: [revision.body, revision.title ?? ""], lock: true,
+        });
         if (existing.latestRevisionId === revision.id) {
           throw conflict("Selected revision is already the latest revision", {
             currentRevisionId: existing.latestRevisionId,
           });
         }
 
+        await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
         const nextRevisionNumber = existing.latestRevisionNumber + 1;
         const [restoredRevision] = await tx
@@ -565,6 +731,7 @@ export function documentService(db: Db) {
           })
           .returning();
 
+        await notifyStatusCardIssueChange(tx, existing.companyId);
         await tx
           .update(documents)
           .set({
@@ -618,6 +785,10 @@ export function documentService(db: Db) {
           .then((rows) => rows[0] ?? null);
 
         if (!existing) throw notFound("Document not found");
+        await assertAgentInteraction(tx, {
+          companyId: existing.companyId, actorAgentId: input.lockedByAgentId,
+          operation: "edit", issueId: input.issueId, lock: true,
+        });
         if (existing.lockedAt) {
           return {
             changed: false as const,
@@ -625,6 +796,7 @@ export function documentService(db: Db) {
           };
         }
 
+        await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
         await tx
           .update(documents)
@@ -654,7 +826,7 @@ export function documentService(db: Db) {
       });
     },
 
-    unlockIssueDocument: async (issueId: string, rawKey: string) => {
+    unlockIssueDocument: async (issueId: string, rawKey: string, actorAgentId?: string | null) => {
       const key = normalizeDocumentKey(rawKey);
       return db.transaction(async (tx) => {
         const existing = await tx
@@ -665,6 +837,9 @@ export function documentService(db: Db) {
           .then((rows) => rows[0] ?? null);
 
         if (!existing) throw notFound("Document not found");
+        await assertAgentInteraction(tx, {
+          companyId: existing.companyId, actorAgentId, operation: "edit", issueId, lock: true,
+        });
         if (!existing.lockedAt) {
           return {
             changed: false as const,
@@ -672,6 +847,7 @@ export function documentService(db: Db) {
           };
         }
 
+        await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
         await tx
           .update(documents)
@@ -701,7 +877,7 @@ export function documentService(db: Db) {
       });
     },
 
-    deleteIssueDocument: async (issueId: string, rawKey: string) => {
+    deleteIssueDocument: async (issueId: string, rawKey: string, actorAgentId?: string | null) => {
       const key = normalizeDocumentKey(rawKey);
       return db.transaction(async (tx) => {
         const existing = await tx
@@ -712,6 +888,9 @@ export function documentService(db: Db) {
           .then((rows) => rows[0] ?? null);
 
         if (!existing) return null;
+        await assertAgentInteraction(tx, {
+          companyId: existing.companyId, actorAgentId, operation: "edit", issueId, lock: true,
+        });
         if (existing.lockedAt) {
           throw conflict("Document is locked", {
             key: existing.key,
@@ -720,7 +899,9 @@ export function documentService(db: Db) {
           });
         }
 
+        await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         await tx.delete(issueDocuments).where(eq(issueDocuments.documentId, existing.id));
+        await notifyStatusCardIssueChange(tx, existing.companyId);
         await tx.delete(documents).where(eq(documents.id, existing.id));
 
         return {
