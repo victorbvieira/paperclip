@@ -184,7 +184,36 @@ Se o arquivo estiver vazio, o `configs:` do compose não foi aplicado — checar
 
 ### Quero atualizar a versão do paperclip
 
-`Dockploy → Rebuild`. O build é a partir de `#prod` no repo, então `git push origin prod` antes do rebuild.
+`Dockploy → Rebuild`. O build é a partir de `#prod` no repo, então `git push origin prod` antes do rebuild. A imagem é sempre compilada na VPS a partir do código do fork (estágio `production` do `Dockerfile`); nenhuma imagem pronta do paperclip é baixada de registry.
+
+Antes de um salto grande de versão, faça um dump manual do banco — as migrations rodam no boot e não têm rollback:
+
+```bash
+docker exec -i <container-postgres> pg_dump -U paperclip -Fc paperclip > /opt/paperclip-pre-update-$(date +%F).dump
+```
+
+### `too many connections for role "paperclip"`
+
+Causa: a role tem `CONNECTION LIMIT` menor que o que o servidor abre. O paperclip já usa pool; o teto por instância é
+`DATABASE_POOL_MAX + 9 + 2 + 2 * DATABASE_DEDICATED_CONNECTION_MAX + 4` (29 com os defaults do `compose.yml`), mais 1–2 conexões enquanto o backup roda. Conexões ociosas são fechadas após `DATABASE_IDLE_TIMEOUT_SECONDS`.
+
+```sql
+ALTER ROLE paperclip CONNECTION LIMIT 40;
+-- conferir quem está usando:
+SELECT application_name, state, count(*) FROM pg_stat_activity
+WHERE usename = 'paperclip' GROUP BY 1, 2;
+```
+
+Durante um redeploy o container antigo e o novo podem coexistir por alguns segundos; a folga acima de 29 cobre isso. Não reduza o limite abaixo do teto calculado — o servidor passa a falhar nas rotinas de recovery em vez de enfileirar.
+
+### Backups do banco ocupando muito disco
+
+Os backups ficam em `/opt/paperclip/instances/default/data/backups`. A política guarda **todos** os backups dos últimos N dias, mais o mais recente de cada semana e de cada mês. O que controla o volume:
+
+- **Frequência**: `PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES` (default do compose: 1440 = 1 por dia). Precisa estar declarada no `compose.yml`; só na aba *Environment* não chega ao container.
+- **Retenção**: *Instance Settings → Backups* na UI (diário 3/7/14 dias, semanal 1/2/4 semanas, mensal 1/3/6 meses). Não existe env para isso.
+
+Com 1 backup por dia e retenção 3 dias / 1 semana / 1 mês ficam ~5 arquivos. Conferir que a variável chegou: `docker exec paperclip env | grep BACKUP`.
 
 ### `failed to set up container networking: Could not attach to network interna: NotFound`
 
@@ -231,8 +260,11 @@ Causa: a env não está definida na aba *Environment* do Dockploy. Gere com `ope
 ## Como manter este fork sincronizado com upstream
 
 ```bash
-git fetch upstream
-git merge upstream/prod      # ou rebase, se preferir histórico linear
+git fetch upstream --tags
+git switch -c update/<tag> prod
+git merge <tag>              # release estável, ex.: v2026.1202.0
+# validar, depois:
+git switch prod && git merge --ff-only update/<tag>
 git push origin prod
 ```
 

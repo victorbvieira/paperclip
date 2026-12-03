@@ -3,8 +3,15 @@ services:
     build:
       context: https://github.com/victorbvieira/paperclip.git#prod
       dockerfile: Dockerfile
+      # O Dockerfile do upstream termina no estágio `cloud` (variante gerenciada,
+      # com plugins de sandbox extras). Self-hosted usa `production`.
+      target: production
     container_name: paperclip
     restart: unless-stopped
+    # Mesmo valor do compose do upstream: dá tempo dos adapters encerrarem as
+    # runs e do servidor fechar as conexões com o Postgres antes do SIGKILL.
+    stop_grace_period: 90s
+    pids_limit: 2048
     user: "0:0"
 
     ports:
@@ -26,6 +33,34 @@ services:
       BETTER_AUTH_TRUSTED_ORIGINS: "${PAPERCLIP_PUBLIC_URL}"
 
       BETTER_AUTH_SECRET: "${BETTER_AUTH_SECRET}"
+
+      # --- Conexões com o Postgres -------------------------------------------
+      # O servidor usa pool (postgres.js). Pior caso por instância:
+      #   DATABASE_POOL_MAX + 9 (pools privados) + 2 (LISTEN)
+      #   + 2 * DATABASE_DEDICATED_CONNECTION_MAX + 4 (dedicadas ociosas)
+      # Com os defaults abaixo: 6 + 9 + 2 + 12 = 29, mais 1-2 durante o backup.
+      # A role precisa de folga acima disso (ver README: CONNECTION LIMIT 40).
+      # Conexões ociosas são devolvidas após DATABASE_IDLE_TIMEOUT_SECONDS.
+      DATABASE_POOL_MAX: "${DATABASE_POOL_MAX:-6}"
+      DATABASE_DEDICATED_CONNECTION_MAX: "${DATABASE_DEDICATED_CONNECTION_MAX:-4}"
+      DATABASE_IDLE_TIMEOUT_SECONDS: "${DATABASE_IDLE_TIMEOUT_SECONDS:-30}"
+
+      # --- Backup do banco ---------------------------------------------------
+      # Variáveis definidas no Dokploy → Environment só servem para interpolar
+      # este arquivo; sem estas linhas o valor NÃO chega ao container e o
+      # servidor usa o default de 60 min (um dump de ~880 MB por hora).
+      # A retenção (dias/semanas/meses) NÃO vem de env: fica em
+      # Instance Settings → Backups na UI.
+      PAPERCLIP_DB_BACKUP_ENABLED: "${PAPERCLIP_DB_BACKUP_ENABLED:-true}"
+      PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES: "${PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES:-1440}"
+
+      # --- Chamadas para o fornecedor (paperclip.ing) -------------------------
+      # Ligadas por default no upstream; desligadas aqui. Telemetria envia
+      # eventos de uso (versão, adapter, modelo, contagem de tokens); o feed de
+      # anúncios busca conteúdo remoto para exibir na UI.
+      PAPERCLIP_TELEMETRY_DISABLED: "1"
+      DO_NOT_TRACK: "1"
+      PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false"
 
       # Z.AI via OpenCode (rota 1 — provider OpenAI-compatible).
       # Lido pelo arquivo /paperclip/.config/opencode/opencode.json injetado
